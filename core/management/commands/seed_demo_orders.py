@@ -72,6 +72,7 @@ class Command(BaseCommand):
                 shipping_address={"name": name, "phone": f"98{rnd.randint(10000000, 99999999)}", "line1": f"{rnd.randint(1, 250)}, Sunrise Residency",
                                   "line2": "", "city": city, "state": state, "pincode": pin},
                 payment_method=method, payment_status=paid, status=status, stock_released=status == "cancelled",
+                amount_paid=subtotal - discount + shipping if paid in ("paid", "refunded") else 0,
                 courier="Delhivery" if status in ("shipped", "delivered") else "",
                 tracking_url=f"https://www.delhivery.com/track/package/{rnd.randint(10**9, 10**10)}" if status in ("shipped", "delivered") else None,
                 gift_note=rnd.choice(["", "", "", "Happy Diwali! Love, Didi"]),

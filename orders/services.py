@@ -12,7 +12,7 @@ from catalog.models import Product
 from core import emails
 from core.models import StoreSettings
 
-from .models import Coupon, Order, OrderEvent, OrderItem, check_coupon
+from .models import Coupon, Lead, LeadEvent, Order, OrderEvent, OrderItem, OrderPayment, check_coupon
 
 log = logging.getLogger(__name__)
 REQUIRED_ADDRESS = ["name", "phone", "line1", "city", "state", "pincode"]
@@ -136,11 +136,14 @@ def mark_paid(order, payment_id, actor="Customer"):
     order = Order.objects.select_for_update().get(pk=order.pk)
     if order.payment_status == "paid":
         return order
+    if order.balance:
+        OrderPayment.objects.create(order=order, amount=order.balance, method="razorpay", note=payment_id or "", actor=actor)
+    order.amount_paid = order.total
     order.payment_status = "paid"
     order.razorpay_payment_id = payment_id or order.razorpay_payment_id
     if order.status == "pending":
         order.status = "processing"
-    order.save(update_fields=["payment_status", "razorpay_payment_id", "status", "updated_at"])
+    order.save(update_fields=["amount_paid", "payment_status", "razorpay_payment_id", "status", "updated_at"])
     _use_coupon(order)
     log_event(order, f"Payment received ({payment_id})", actor)
     transaction.on_commit(lambda: emails.order_placed(order))
@@ -167,7 +170,11 @@ def change_status(order, new_status, actor):
     if old == "cancelled":
         raise ValidationError({"detail": "A cancelled order can't be reopened. Ask the customer to order again."})
     order.status = new_status
-    order.save(update_fields=["status", "updated_at"])
+    fields = ["status", "updated_at"]
+    if new_status in ("shipped", "delivered") and order.production_status and order.production_status != "ready":
+        order.production_status = "ready"
+        fields.append("production_status")
+    order.save(update_fields=fields)
     if new_status == "cancelled":
         release_stock(order)
         if order.payment_status == "pending":
@@ -178,7 +185,61 @@ def change_status(order, new_status, actor):
     return order
 
 
+
+def payment_label(order):
+    """Plain words for emails: how this order is paid."""
+    if order.payment_status == "paid":
+        return "Paid online" if order.payment_method == "razorpay" else "Paid"
+    if order.payment_status == "partial":
+        return f"₹{order.amount_paid:,} paid, ₹{order.balance:,} due"
+    return {"cod": "Cash on delivery", "razorpay": "Online payment pending"}.get(order.payment_method, "Pay later")
+
+
+def _sync_payment_status(order):
+    if order.amount_paid >= order.total and order.total > 0:
+        order.payment_status = "paid"
+    elif order.amount_paid > 0:
+        order.payment_status = "partial"
+    elif order.payment_status in ("paid", "partial"):
+        order.payment_status = "pending"
+
+
+@transaction.atomic
+def record_payment(order, *, amount, method, note="", actor="System", event=None):
+    """Money received for an order (advance, balance, COD cash). Keeps amount_paid and payment_status right."""
+    order = Order.objects.select_for_update().get(pk=order.pk)
+    amount = _whole(amount, "amount", 0)
+    if amount <= 0:
+        raise ValidationError({"amount": ["Enter the amount received."]})
+    if order.status == "cancelled":
+        raise ValidationError({"detail": "This order is cancelled. Payments can't be added to it."})
+    if order.payment_status == "refunded":
+        raise ValidationError({"detail": "This order was refunded."})
+    if amount > order.balance:
+        raise ValidationError({"amount": [f"Only ₹{order.balance:,} is due on this order." if order.balance else "This order is already fully paid."]})
+    if method not in dict(OrderPayment.METHODS):
+        raise ValidationError({"method": ["Choose how the money was received."]})
+    was = order.payment_status
+    OrderPayment.objects.create(order=order, amount=amount, method=method, note=str(note or "")[:160], actor=actor)
+    order.amount_paid += amount
+    _sync_payment_status(order)
+    if order.payment_method == "razorpay" and order.status == "pending" and order.payment_status == "paid":
+        order.status = "processing"
+    order.save(update_fields=["amount_paid", "payment_status", "status", "updated_at"])
+    if was == "pending" and order.payment_method == "razorpay" and order.payment_status == "paid":
+        _use_coupon(order)
+    label = dict(OrderPayment.METHODS)[method]
+    log_event(order, event or (f"₹{amount:,} received ({label})" + (f": {note}" if note else "")
+                               + (f". ₹{order.balance:,} still due" if order.balance else ". Fully paid")), actor)
+    return order
+
+
+def log_lead(lead, message, actor="System"):
+    LeadEvent.objects.create(lead=lead, message=message[:255], actor=actor)
+
+
 MANUAL_STATUSES = ("processing", "shipped", "delivered")
+MANUAL_METHODS = ("offline", "cod")
 
 
 def _whole(value, field, default=None):
@@ -193,53 +254,97 @@ def _whole(value, field, default=None):
     return n
 
 
+def _date(value, field):
+    if value in (None, ""):
+        return None
+    from datetime import date
+
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        raise ValidationError({field: ["Enter a valid date."]})
+
+
 @transaction.atomic
 def create_manual_order(*, data, actor):
-    """An order the shop staff types in themselves (phone, WhatsApp, Instagram, walk-in).
+    """An order the shop staff types in themselves (phone, WhatsApp, Instagram, walk-in, a won lead).
 
-    Only reachable from the admin panel. Unlike checkout it lets staff set the price per
-    line, a flat discount, the shipping charge and whether the money is already collected.
+    Only reachable from the admin panel. Lines can be catalogue products (stock goes down) or
+    custom made-to-order items (no stock). Staff set prices, discount, shipping and any advance received.
     """
+    from django.core.exceptions import ValidationError as DjangoValidationError
+    from django.core.validators import URLValidator, validate_email
+
     from accounts.models import User
+    from catalog.models import Section
 
     items = data.get("items") or []
     addr = data.get("shipping_address") or {}
     email = str(data.get("email") or "").strip().lower()
-    method = data.get("payment_method") or "cod"
-    pay_status = data.get("payment_status") or "pending"
+    method = data.get("payment_method") or "offline"
     status = data.get("status") or "processing"
+    source = data.get("source") or "other"
+    production = data.get("production_status") or ""
+    due_date = _date(data.get("due_date"), "due_date")
+    advance = data.get("advance") or {}
 
-    if not items:
-        raise ValidationError({"detail": "Add at least one product."})
     if not str(addr.get("name", "")).strip() or not str(addr.get("phone", "")).strip():
         raise ValidationError({"detail": "Customer name and phone are required."})
-    if method not in dict(Order.PAYMENT_METHODS):
-        raise ValidationError({"payment_method": ["Choose a payment method."]})
-    if pay_status not in ("pending", "paid"):
-        raise ValidationError({"payment_status": ["Choose paid or unpaid."]})
+    if method not in MANUAL_METHODS:
+        raise ValidationError({"payment_method": ["Choose cash on delivery or offline payment."]})
     if status not in MANUAL_STATUSES:
-        raise ValidationError({"status": ["Choose processing, shipped or delivered."]})
+        raise ValidationError({"status": ["Choose to ship, shipped or delivered."]})
+    if source not in dict(Order.SOURCES):
+        raise ValidationError({"source": ["Choose where the order came from."]})
+    if production and production not in dict(Order.PRODUCTION):
+        raise ValidationError({"production_status": ["Unknown production step."]})
     if email:
-        from django.core.validators import validate_email
-        from django.core.exceptions import ValidationError as DjangoValidationError
         try:
             validate_email(email)
         except DjangoValidationError:
             raise ValidationError({"email": ["Enter a valid email or leave it empty."]})
 
-    wanted = {}
+    lead = None
+    if data.get("lead_id"):
+        lead = Lead.objects.select_for_update().filter(pk=_whole(data["lead_id"], "lead_id", 0)).first()
+        if not lead:
+            raise ValidationError({"detail": "That lead no longer exists."})
+        if lead.order_id:
+            raise ValidationError({"detail": f"This lead is already converted to order {lead.order.order_number}."})
+
+    # Split catalogue lines and custom lines
+    wanted, custom = {}, []
+    sections = {}
     for line in items:
-        pid = _whole(line.get("product_id"), "items", 0)
         qty = _whole(line.get("quantity"), "items", 0)
         if qty <= 0:
             continue
-        entry = wanted.setdefault(pid, {"qty": 0, "price": None})
-        entry["qty"] += qty
         price = _whole(line.get("price"), "items")
-        if price is not None:
-            entry["price"] = price
-    if not wanted:
-        raise ValidationError({"detail": "Add at least one product."})
+        if line.get("custom"):
+            name = str(line.get("name") or "").strip()[:120]
+            if not name:
+                raise ValidationError({"items": ["Give the custom item a name."]})
+            if price is None:
+                raise ValidationError({"items": [f"Enter a price for {name}."]})
+            ref = str(line.get("reference_url") or "").strip()
+            if ref:
+                try:
+                    URLValidator()(ref)
+                except DjangoValidationError:
+                    raise ValidationError({"items": [f"The photo link for {name} isn't a valid link."]})
+            sid = _whole(line.get("section_id"), "items")
+            if sid and sid not in sections:
+                sections[sid] = Section.objects.filter(pk=sid).first()
+            custom.append({"name": name, "details": str(line.get("details") or "").strip()[:2000], "reference_url": ref[:500],
+                           "section": sections.get(sid) if sid else None, "price": price, "qty": qty})
+        else:
+            pid = _whole(line.get("product_id"), "items", 0)
+            entry = wanted.setdefault(pid, {"qty": 0, "price": None})
+            entry["qty"] += qty
+            if price is not None:
+                entry["price"] = price
+    if not wanted and not custom:
+        raise ValidationError({"detail": "Add at least one product or custom item."})
 
     products = {p.id: p for p in Product.objects.select_for_update().filter(id__in=wanted)}
     lines, subtotal = [], 0
@@ -252,6 +357,7 @@ def create_manual_order(*, data, actor):
         price = p.price if w["price"] is None else w["price"]
         lines.append((p, w["qty"], price))
         subtotal += price * w["qty"]
+    subtotal += sum(c["price"] * c["qty"] for c in custom)
 
     store = StoreSettings.load()
     discount = min(_whole(data.get("discount"), "discount", 0), subtotal)
@@ -260,9 +366,13 @@ def create_manual_order(*, data, actor):
         shipping = store.shipping_for(subtotal)
     total = subtotal - discount + shipping
 
-    # Unpaid online orders wait for payment, like the storefront does
-    if method == "razorpay" and pay_status == "pending":
-        status = "pending"
+    advance_amount = _whole(advance.get("amount"), "advance", 0)
+    if advance_amount > total:
+        raise ValidationError({"advance": [f"Advance can't be more than the order total (₹{total:,})."]})
+    if custom and not production:
+        production = "designing"
+    if not custom:
+        production = ""
 
     order = Order.objects.create(
         user=User.objects.filter(email__iexact=email).first() if email else None,
@@ -270,17 +380,32 @@ def create_manual_order(*, data, actor):
         shipping_address={k: str(addr.get(k, "")).strip() for k in REQUIRED_ADDRESS + ["line2"]},
         gift_note=str(data.get("gift_note") or "")[:500],
         admin_note=str(data.get("admin_note") or ""),
-        payment_method=method, payment_status=pay_status, status=status,
+        payment_method=method, payment_status="pending", status=status, source=source,
+        production_status=production, due_date=due_date, lead=lead,
     )
     OrderItem.objects.bulk_create([
-        OrderItem(order=order, product=p, slug=p.slug, name=p.name, color=p.color, size=p.size, price=price, quantity=q)
+        OrderItem(order=order, product=p, slug=p.slug, name=p.name, color=p.color, size=p.size, price=price, quantity=q,
+                  section_id=p.section_id)
         for p, q, price in lines
+    ] + [
+        OrderItem(order=order, product=None, slug="", name=c["name"], size="Custom", price=c["price"], quantity=c["qty"],
+                  is_custom=True, details=c["details"], reference_url=c["reference_url"], section=c["section"])
+        for c in custom
     ])
     for p, q, _ in lines:
         Product.objects.filter(pk=p.pk).update(stock=F("stock") - q)
 
-    log_event(order, f"Order added manually ({order.get_payment_method_display()}, "
-                     f"{'paid' if pay_status == 'paid' else 'unpaid'})", actor)
+    log_event(order, f"Order added manually ({dict(Order.SOURCES)[source]})" + (f" from lead #{lead.pk}" if lead else ""), actor)
+    if advance_amount:
+        order = record_payment(order, amount=advance_amount, method=advance.get("method") or "cash",
+                               note=advance.get("note") or "", actor=actor,
+                               event=f"Advance ₹{advance_amount:,} received ({dict(OrderPayment.METHODS).get(advance.get('method') or 'cash', 'Other')})")
+
+    if lead:
+        lead.status, lead.order = "won", order
+        lead.save(update_fields=["status", "order", "updated_at"])
+        log_lead(lead, f"Converted to order {order.order_number} (₹{total:,})", actor)
+
     if data.get("notify_customer") and email:
         transaction.on_commit(lambda: emails.order_placed(order))
     return order

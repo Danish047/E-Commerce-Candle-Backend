@@ -11,6 +11,7 @@ router.register("categories", views.CategoryViewSet, basename="admin-categories"
 router.register("moods", views.MoodViewSet, basename="admin-moods")
 router.register("occasions", views.OccasionViewSet, basename="admin-occasions")
 router.register("orders", views.OrderViewSet, basename="admin-orders")
+router.register("leads", views.LeadViewSet, basename="admin-leads")
 router.register("coupons", views.CouponViewSet, basename="admin-coupons")
 router.register("customers", views.CustomerViewSet, basename="admin-customers")
 router.register("staff", views.StaffUserViewSet, basename="admin-staff")

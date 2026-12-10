@@ -24,8 +24,10 @@ def _lines(order):
 def order_placed(order):
     from .models import StoreSettings
 
+    from orders.services import payment_label
+
     store = StoreSettings.load()
-    pay = "Cash on delivery" if order.payment_method == "cod" else "Paid online"
+    pay = payment_label(order)
     body = (
         f"Hi {order.shipping_address.get('name', '')},\n\n"
         f"Thank you for your order {order.order_number}. We're hand-pouring it now.\n\n"

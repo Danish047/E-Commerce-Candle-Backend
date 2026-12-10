@@ -177,7 +177,7 @@ class AdminPanelTests(TestCase):
 
     def test_dashboard_and_lists(self):
         for url in ["dashboard/?days=7", "products/", "orders/", "customers/", "coupons/", "reviews/", "messages/",
-                    "subscribers/", "categories/", "moods/", "occasions/", "quiz/", "settings/", "staff/", "nav-counts/",
+                    "subscribers/", "leads/", "categories/", "moods/", "occasions/", "quiz/", "settings/", "staff/", "nav-counts/",
                     "search/?q=chai"]:
             r = self.c.get(f"/api/admin/{url}")
             self.assertEqual(r.status_code, 200, f"{url}: {r.content[:200]}")
@@ -215,30 +215,147 @@ class AdminPanelTests(TestCase):
         self.assertGreaterEqual(len(cancel.data["events"]), 3)
         self.assertEqual(self.c.get("/api/admin/orders/export/").status_code, 200)
 
+    def _section(self, name="3D Printing"):
+        from catalog.models import Section
+        return Section.objects.get_or_create(slug=name.lower().replace(" ", "-"), defaults={"name": name})[0]
+
     def test_staff_can_add_order_manually(self):
         p = Product.objects.get(slug="monsoon-chai")
         start = p.stock
         body = {
             "items": [{"product_id": p.id, "quantity": 2, "price": 500}],
             "shipping_address": {"name": "Walk-in Ravi", "phone": "9876543210"},
-            "payment_method": "cod", "payment_status": "paid", "status": "delivered",
-            "discount": 100, "shipping": 0, "admin_note": "Sold at the stall",
+            "payment_method": "offline", "status": "delivered", "source": "walkin",
+            "discount": 100, "shipping": 0, "admin_note": "Sold at the stall", "advance": {"amount": 900, "method": "upi"},
         }
         r = self.c.post("/api/admin/orders/", body, format="json")
         self.assertEqual(r.status_code, 201, r.content)
-        self.assertEqual((r.data["subtotal"], r.data["discount"], r.data["total"]), (1000, 100, 900))
-        self.assertEqual((r.data["status"], r.data["payment_status"], r.data["email"]), ("delivered", "paid", ""))
+        self.assertEqual((r.data["subtotal"], r.data["discount"], r.data["total"], r.data["amount_paid"], r.data["balance"]),
+                         (1000, 100, 900, 900, 0))
+        self.assertEqual((r.data["status"], r.data["payment_status"], r.data["email"], r.data["production_status"]),
+                         ("delivered", "paid", "", ""))
+        self.assertEqual(r.data["payments"][0]["method"], "upi")
         p.refresh_from_db()
         self.assertEqual(p.stock, start - 2)
-        # the order can still be updated later even without an email
         num = r.data["order_number"]
         self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"admin_note": "ok"}, format="json").status_code, 200)
-        # unpaid online order waits for payment; too many units is refused
-        r2 = self.c.post("/api/admin/orders/", {**body, "payment_method": "razorpay", "payment_status": "pending", "email": "a@b.in"}, format="json")
-        self.assertEqual(r2.data["status"], "pending")
-        self.assertEqual(self.c.post("/api/admin/orders/", {**body, "items": [{"product_id": p.id, "quantity": 99999}]}, format="json").status_code, 400)
-        # storefront customers and anonymous visitors can't use it
+        # wrong inputs are refused
+        bad = [
+            {**body, "items": [{"product_id": p.id, "quantity": 99999}]},
+            {**body, "payment_method": "razorpay"},
+            {**body, "advance": {"amount": 5000}},
+            {**body, "items": [{"custom": True, "name": "", "price": 10, "quantity": 1}]},
+            {**body, "items": [{"custom": True, "name": "X", "quantity": 1}]},
+            {**body, "items": []},
+            {**body, "shipping_address": {"name": "No phone"}},
+        ]
+        for b in bad:
+            self.assertEqual(self.c.post("/api/admin/orders/", b, format="json").status_code, 400, b)
         self.assertEqual(APIClient().post("/api/admin/orders/", body, format="json").status_code, 401)
+
+    def test_custom_order_with_advance_and_production(self):
+        sec = self._section()
+        p = Product.objects.get(slug="monsoon-chai")
+        start = p.stock
+        r = self.c.post("/api/admin/orders/", {
+            "items": [
+                {"custom": True, "name": "Couple figurine", "details": "6 inch, wedding", "price": 3500, "quantity": 1,
+                 "section_id": sec.id, "reference_url": "https://example.com/photo.jpg"},
+                {"product_id": p.id, "quantity": 1},
+            ],
+            "shipping_address": {"name": "Priya", "phone": "9000000000", "line1": "1 MG Road", "city": "Lucknow", "state": "Uttar Pradesh", "pincode": "226001"},
+            "email": "priya@x.in", "payment_method": "offline", "source": "instagram", "shipping": 0,
+            "due_date": "2026-12-25", "advance": {"amount": 1000, "method": "upi", "note": "GPay"},
+        }, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        o = r.data
+        total = 3500 + p.price
+        self.assertEqual((o["total"], o["amount_paid"], o["balance"], o["payment_status"]), (total, 1000, total - 1000, "partial"))
+        self.assertEqual((o["production_status"], o["due_date"], o["source"]), ("designing", "2026-12-25", "instagram"))
+        custom = [i for i in o["items"] if i["is_custom"]][0]
+        self.assertEqual((custom["product_id"], custom["section_name"], custom["details"]), (None, "3D Printing", "6 inch, wedding"))
+        p.refresh_from_db()
+        self.assertEqual(p.stock, start - 1)  # only the catalogue line touches stock
+        num = o["order_number"]
+
+        # filters
+        self.assertEqual(self.c.get("/api/admin/orders/?custom=1").data["count"], 1)
+        self.assertEqual(self.c.get(f"/api/admin/orders/?section={sec.id}").data["count"], 1)
+        self.assertEqual(self.c.get("/api/admin/orders/?balance=due").data["results"][0]["order_number"], num)
+
+        # payments: too much is refused, the balance closes it
+        self.assertEqual(self.c.post(f"/api/admin/orders/{num}/payments/", {"amount": total}, format="json").status_code, 400)
+        self.assertEqual(self.c.post(f"/api/admin/orders/{num}/payments/", {"amount": 0}, format="json").status_code, 400)
+        r = self.c.post(f"/api/admin/orders/{num}/payments/", {"amount": 500, "method": "cash"}, format="json")
+        self.assertEqual((r.status_code, r.data["amount_paid"], r.data["payment_status"]), (201, 1500, "partial"))
+        r = self.c.patch(f"/api/admin/orders/{num}/", {"payment_status": "paid"}, format="json")
+        self.assertEqual((r.data["amount_paid"], r.data["balance"], r.data["payment_status"], len(r.data["payments"])),
+                         (total, 0, "paid", 3))
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"payment_status": "partial"}, format="json").status_code, 400)
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"payment_status": "pending"}, format="json").status_code, 400)
+
+        # production steps, then shipping marks it ready
+        r = self.c.patch(f"/api/admin/orders/{num}/", {"production_status": "printing", "due_date": ""}, format="json")
+        self.assertEqual((r.data["production_status"], r.data["due_date"]), ("printing", None))
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"production_status": "flying"}, format="json").status_code, 400)
+        r = self.c.patch(f"/api/admin/orders/{num}/", {"status": "shipped", "tracking_url": "https://t.example/1"}, format="json")
+        self.assertEqual((r.data["status"], r.data["production_status"]), ("shipped", "ready"))
+        self.assertEqual(self.c.get("/api/admin/orders/export/").status_code, 200)
+        # cancelling puts only real stock back; a refund can then be recorded
+        r = self.c.patch(f"/api/admin/orders/{num}/", {"status": "cancelled"}, format="json")
+        p.refresh_from_db()
+        self.assertEqual((r.data["status"], p.stock), ("cancelled", start))
+        self.assertEqual(self.c.post(f"/api/admin/orders/{num}/payments/", {"amount": 1}, format="json").status_code, 400)
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"payment_status": "refunded"}, format="json").data["payment_status"], "refunded")
+
+    def test_cod_delivery_records_cash(self):
+        p = Product.objects.get(slug="monsoon-chai")
+        r = APIClient().post("/api/orders/", {"items": [{"product_id": p.id, "quantity": 1}], "email": "g@x.in", "payment_method": "cod",
+                                              "shipping_address": {"name": "G", "phone": "9", "line1": "x", "city": "y", "state": "z", "pincode": "452001"}},
+                             format="json")
+        num = r.data["order"]["order_number"]
+        self.assertEqual(r.data["order"]["balance"], r.data["order"]["total"])
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"payment_status": "refunded"}, format="json").status_code, 400)
+        r = self.c.patch(f"/api/admin/orders/{num}/", {"status": "delivered", "payment_status": "paid"}, format="json")
+        self.assertEqual((r.data["status"], r.data["payment_status"], r.data["balance"]), ("delivered", "paid", 0))
+        self.assertEqual(r.data["payments"][0]["method"], "cash")
+
+    def test_leads_pipeline_and_convert(self):
+        sec = self._section()
+        r = self.c.post("/api/admin/leads/", {"name": "Aman", "phone": "9111111111", "source": "instagram", "section": sec.id,
+                                              "requirement": "Couple figurine for anniversary", "budget": 3000}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        lid = r.data["id"]
+        self.assertEqual(self.c.post("/api/admin/leads/", {"name": "X", "requirement": " "}, format="json").status_code, 400)
+        self.assertEqual(self.c.get("/api/admin/nav-counts/").data["leads"], 1)  # new lead
+        r = self.c.patch(f"/api/admin/leads/{lid}/", {"status": "quoted", "quote_amount": 3200, "next_follow_up": "2020-01-01"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertGreaterEqual(len(r.data["events"]), 4)
+        self.assertEqual(self.c.patch(f"/api/admin/leads/{lid}/", {"status": "won"}, format="json").status_code, 400)
+        lst = self.c.get("/api/admin/leads/?follow_up=due")
+        self.assertEqual((lst.data["count"], lst.data["results"][0]["id"]), (1, lid))
+        self.assertEqual(self.c.get("/api/admin/leads/?status=open").data["status_counts"]["due"], 1)
+        self.assertEqual(self.c.post(f"/api/admin/leads/{lid}/note/", {"message": "Sent design on WhatsApp"}, format="json").status_code, 201)
+
+        body = {"lead_id": lid, "items": [{"custom": True, "name": "Couple figurine", "price": 3200, "quantity": 1, "section_id": sec.id}],
+                "shipping_address": {"name": "Aman", "phone": "9111111111"}, "source": "instagram", "shipping": 0,
+                "advance": {"amount": 1500, "method": "upi"}}
+        r = self.c.post("/api/admin/orders/", body, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual((r.data["lead_id"], r.data["payment_status"], r.data["balance"]), (lid, "partial", 1700))
+        lead = self.c.get(f"/api/admin/leads/{lid}/").data
+        self.assertEqual((lead["status"], lead["order_number"]), ("won", r.data["order_number"]))
+        self.assertEqual(self.c.post("/api/admin/orders/", body, format="json").status_code, 400)  # converted only once
+        self.assertEqual(self.c.patch(f"/api/admin/leads/{lid}/", {"status": "new"}, format="json").status_code, 400)
+        self.assertEqual(self.c.patch(f"/api/admin/leads/{lid}/", {"next_follow_up": None}, format="json").status_code, 200)
+        self.assertEqual(self.c.delete(f"/api/admin/leads/{lid}/").status_code, 400)
+        # a lost lead keeps its reason; an unconverted lead can be deleted
+        r = self.c.post("/api/admin/leads/", {"name": "B", "requirement": "Keychain"}, format="json")
+        r = self.c.patch(f"/api/admin/leads/{r.data['id']}/", {"status": "lost", "lost_reason": "Too costly"}, format="json")
+        self.assertEqual((r.data["status"], r.data["lost_reason"]), ("lost", "Too costly"))
+        self.assertEqual(self.c.delete(f"/api/admin/leads/{r.data['id']}/").status_code, 204)
+        self.assertEqual(self.c.get("/api/admin/dashboard/?days=7").status_code, 200)
+        self.assertEqual(self.c.get("/api/admin/customers/").status_code, 200)
 
     def test_staff_management(self):
         r = self.c.post("/api/admin/staff/", {"name": "Asha", "email": "asha@test.in", "password": "helper123"}, format="json")

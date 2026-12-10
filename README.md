@@ -139,7 +139,8 @@ All under `/api/admin/`, JWT required, staff only unless marked.
 | `search/?q=` | Quick search across orders, products, customers |
 | `products/` (+ `duplicate/`, `images/`, `images/reorder/`, `bulk/`) | Filters: `search, category, status, stock, ordering` |
 | `categories/`, `moods/`, `occasions/` | Collections |
-| `orders/` (+ `note/`, `export/`) | By order number; PATCH status, payment, courier, tracking; POST adds an order by hand (staff only) |
+| `orders/` (+ `note/`, `payments/`, `export/`) | By order number; PATCH status, payment, production, due date, courier, tracking; POST adds an order by hand with catalogue or custom items and an optional advance (staff only); `payments/` records advance / part / balance payments |
+| `leads/` (+ `note/`) | Enquiries that are not orders yet: pipeline New → Contacted → Quote sent → Won / Lost, follow-up dates; POST `orders/` with `lead_id` converts one |
 | `coupons/`, `customers/` (+ `export/`), `reviews/`, `messages/`, `subscribers/` (+ `export/`), `quiz/` | |
 | `staff/` | Owner only |
 | `settings/` | Everyone reads, owner writes |

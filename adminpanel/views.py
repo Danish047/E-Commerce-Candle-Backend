@@ -22,17 +22,17 @@ from catalog.models import Category, Mood, Occasion, Product, ProductImage, Revi
 from catalog.views import StorePagination
 from core.models import Announcement, Banner, ContactMessage, NewsletterSubscriber, QuizQuestion, StoreSettings
 from orders import services
-from orders.models import Coupon, Order, OrderItem
+from orders.models import Coupon, Lead, Order, OrderItem
 
 from . import serializers as s
 from .permissions import IsOwner, IsStaff, StaffReadOwnerWrite
 
 # Revenue counts paid online orders and COD orders that weren't cancelled
-COUNTED = Q(payment_status="paid") | Q(payment_method="cod", payment_status__in=["pending", "paid"])
+COUNTED = Q(payment_status__in=["paid", "partial"]) | Q(payment_method__in=["cod", "offline"], payment_status="pending")
 COUNTED &= ~Q(status="cancelled")
 
 
-SPENT = (Q(orders__payment_status="paid") | Q(orders__payment_method="cod")) & ~Q(orders__status="cancelled")
+SPENT = (Q(orders__payment_status__in=["paid", "partial"]) | Q(orders__payment_method__in=["cod", "offline"])) & ~Q(orders__status="cancelled")
 
 
 class AdminPagination(StorePagination):
@@ -394,9 +394,15 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
     def filtered(self):
         p = self.request.query_params
         qs = Order.objects.select_related("user").annotate(items_count=Coalesce(Sum("items__quantity"), 0))
-        for key in ("status", "payment_status", "payment_method"):
+        for key in ("status", "payment_status", "payment_method", "production_status", "source"):
             if p.get(key):
                 qs = qs.filter(**{key: p[key]})
+        if p.get("section"):
+            qs = qs.filter(pk__in=OrderItem.objects.filter(section_id=p["section"]).values("order_id"))
+        if p.get("custom") == "1":
+            qs = qs.filter(pk__in=OrderItem.objects.filter(is_custom=True).values("order_id"))
+        if p.get("balance") == "due":
+            qs = qs.filter(total__gt=F("amount_paid")).exclude(status="cancelled").exclude(payment_status="refunded")
         if p.get("search"):
             q = p["search"].strip()
             qs = qs.filter(Q(order_number__icontains=q) | Q(email__icontains=q) | Q(shipping_address__name__icontains=q)
@@ -415,7 +421,7 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
     def get_queryset(self):
         if self.action == "list":
             return self.filtered()
-        return Order.objects.select_related("user").prefetch_related("items", "events")
+        return Order.objects.select_related("user", "lead").prefetch_related("items__section", "events", "payments")
 
     def list(self, request, *args, **kwargs):
         response = super().list(request, *args, **kwargs)
@@ -427,33 +433,69 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
         order = self.get_object()
         data, who = request.data, actor(request)
 
-        # 1) plain fields first, so a "shipped" email already carries the tracking link
+        # 1) money first (it saves the order itself), then reload so nothing is overwritten
+        if "payment_status" in data and data["payment_status"] != order.payment_status:
+            new = data["payment_status"]
+            if new == "paid":
+                if order.balance:
+                    method = {"cod": "cash", "razorpay": "razorpay"}.get(order.payment_method, "other")
+                    services.record_payment(order, amount=order.balance, method=method, actor=who,
+                                            event=f"Payment marked paid (₹{order.balance:,} received)")
+            elif new == "refunded":
+                if not order.amount_paid:
+                    raise ValidationError({"payment_status": ["Nothing was paid on this order, so there is nothing to refund."]})
+                Order.objects.filter(pk=order.pk).update(payment_status="refunded")
+                services.log_event(order, f"Payment marked refunded (₹{order.amount_paid:,})", who)
+            elif new in ("pending", "failed"):
+                if order.amount_paid:
+                    raise ValidationError({"payment_status": ["Money was already received on this order."]})
+                Order.objects.filter(pk=order.pk).update(payment_status=new)
+                services.log_event(order, f"Payment marked {new}", who)
+            else:
+                raise ValidationError({"payment_status": ["Use Record payment to add a part payment."]})
+            order.refresh_from_db()
+
+        # 2) plain fields, so a "shipped" email already carries the tracking link
         changed = []
         for field in ("tracking_url", "courier", "admin_note"):
             if field in data and (data[field] or "") != (getattr(order, field) or ""):
                 setattr(order, field, data[field] or (None if field == "tracking_url" else ""))
                 changed.append(field)
-        if "payment_status" in data and data["payment_status"] != order.payment_status:
-            if data["payment_status"] not in dict(Order.PAYMENT_STATUS):
-                raise ValidationError({"payment_status": ["Unknown payment status."]})
-            if data["payment_status"] == "paid" and order.payment_method == "razorpay" and order.payment_status == "pending":
-                services._use_coupon(order)
-            order.payment_status = data["payment_status"]
-            changed.append("payment_status")
-            services.log_event(order, f"Payment marked {order.get_payment_status_display().lower()}", who)
+        if "production_status" in data and (data["production_status"] or "") != order.production_status:
+            new = data["production_status"] or ""
+            if new and new not in dict(Order.PRODUCTION):
+                raise ValidationError({"production_status": ["Unknown production step."]})
+            order.production_status = new
+            changed.append("production_status")
+            services.log_event(order, f"Production: {dict(Order.PRODUCTION).get(new, 'not tracked')}", who)
+        if "due_date" in data:
+            new = services._date(data["due_date"], "due_date")
+            if new != order.due_date:
+                order.due_date = new
+                changed.append("due_date")
+                services.log_event(order, f"Due date set to {new:%d %b %Y}" if new else "Due date removed", who)
         if changed:
-            order.full_clean(exclude=["user", "coupon", "order_number"])
+            order.full_clean(exclude=["user", "coupon", "order_number", "lead"])
             order.save()
             if "tracking_url" in changed and order.tracking_url:
                 services.log_event(order, f"Tracking added{f' ({order.courier})' if order.courier else ''}", who)
 
-        # 2) then the status change (emails the customer, releases stock on cancel)
+        # 3) then the status change (emails the customer, releases stock on cancel)
         if "status" in data and data["status"] != order.status:
             if data["status"] not in dict(Order.STATUS):
                 raise ValidationError({"status": ["Unknown status."]})
             services.change_status(order, data["status"], who)
 
         return Response(s.OrderDetailAdminSerializer(self.get_queryset().get(pk=order.pk)).data)
+
+    @action(detail=True, methods=["post"])
+    def payments(self, request, order_number=None):
+        """Record money received: advance, balance or a part payment."""
+        order = self.get_object()
+        d = request.data
+        services.record_payment(order, amount=d.get("amount"), method=d.get("method") or "cash", note=d.get("note") or "",
+                                actor=actor(request))
+        return Response(s.OrderDetailAdminSerializer(self.get_queryset().get(pk=order.pk)).data, status=201)
 
     def create(self, request, *args, **kwargs):
         """Staff add an order themselves (phone / WhatsApp / walk-in). Admin login only."""
@@ -478,14 +520,88 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
                 o.order_number, timezone.localtime(o.created_at).strftime("%Y-%m-%d %H:%M"), a.get("name", ""), o.email,
                 a.get("phone", ""), f"{a.get('line1', '')} {a.get('line2', '')}".strip(), a.get("city", ""), a.get("state", ""),
                 a.get("pincode", ""), "; ".join(f"{i.quantity}× {i.name}" for i in o.items.all()), o.subtotal, o.discount,
-                o.coupon_code or "", o.shipping, o.total, o.payment_method, o.payment_status, o.status, o.tracking_url or "",
+                o.coupon_code or "", o.shipping, o.total, o.amount_paid, o.balance, o.payment_method, o.payment_status, o.status,
+                o.get_production_status_display() if o.production_status else "", o.get_source_display(), o.tracking_url or "",
             ])
         return csv_response(
             f"orders-{timezone.localdate()}.csv",
             ["Order", "Date", "Name", "Email", "Phone", "Address", "City", "State", "Pincode", "Items", "Subtotal",
-             "Discount", "Coupon", "Shipping", "Total", "Payment", "Payment status", "Status", "Tracking"],
+             "Discount", "Coupon", "Shipping", "Total", "Paid", "Balance", "Payment", "Payment status", "Status", "Production",
+             "Source", "Tracking"],
             rows,
         )
+
+
+# ── Leads (enquiries that are not orders yet) ─────────
+class LeadViewSet(StaffViewSet):
+    def get_serializer_class(self):
+        return s.LeadListSerializer if self.action == "list" else s.LeadSerializer
+
+    def get_queryset(self):
+        qs = Lead.objects.select_related("section", "order")
+        if self.action != "list":
+            return qs.prefetch_related("events")
+        p = self.request.query_params
+        status_ = p.get("status")
+        if status_ == "open":
+            qs = qs.filter(status__in=Lead.OPEN)
+        elif status_:
+            qs = qs.filter(status=status_)
+        for key in ("source", "section"):
+            if p.get(key):
+                qs = qs.filter(**{key: p[key]})
+        if p.get("follow_up") == "due":
+            qs = qs.filter(status__in=Lead.OPEN, next_follow_up__lte=timezone.localdate())
+        if p.get("search"):
+            q = p["search"].strip()
+            qs = qs.filter(Q(name__icontains=q) | Q(phone__icontains=q) | Q(email__icontains=q) | Q(requirement__icontains=q))
+        if status_ in (None, "", "open") and p.get("follow_up") != "due":
+            # open leads: the ones to call first on top
+            return qs.order_by(F("next_follow_up").asc(nulls_last=True), "-created_at")
+        return qs.order_by("-updated_at")
+
+    def list(self, request, *args, **kwargs):
+        response = super().list(request, *args, **kwargs)
+        counts = dict(Lead.objects.values_list("status").annotate(n=Count("id")))
+        today = timezone.localdate()
+        response.data["status_counts"] = {
+            "open": sum(counts.get(k, 0) for k in Lead.OPEN), **counts,
+            "due": Lead.objects.filter(status__in=Lead.OPEN, next_follow_up__lte=today).count(),
+        }
+        return response
+
+    def perform_create(self, serializer):
+        who = actor(self.request)
+        lead = serializer.save(created_by=who)
+        services.log_lead(lead, f"Lead added ({lead.get_source_display()})", who)
+
+    def perform_update(self, serializer):
+        old = Lead.objects.get(pk=serializer.instance.pk)
+        lead = serializer.save()
+        who = actor(self.request)
+        if lead.status != old.status:
+            msg = f"Status: {old.get_status_display()} → {lead.get_status_display()}"
+            services.log_lead(lead, msg + (f" ({lead.lost_reason})" if lead.status == "lost" and lead.lost_reason else ""), who)
+        if lead.quote_amount != old.quote_amount and lead.quote_amount is not None:
+            services.log_lead(lead, f"Quote set to ₹{lead.quote_amount:,}", who)
+        if lead.next_follow_up != old.next_follow_up:
+            services.log_lead(lead, f"Follow-up on {lead.next_follow_up:%d %b %Y}" if lead.next_follow_up else "Follow-up cleared", who)
+
+    def destroy(self, request, *args, **kwargs):
+        lead = self.get_object()
+        if lead.order_id:
+            raise ValidationError({"detail": "This lead became an order, so it is kept for your records."})
+        lead.delete()
+        return Response(status=204)
+
+    @action(detail=True, methods=["post"])
+    def note(self, request, pk=None):
+        lead = self.get_object()
+        text = str(request.data.get("message", "")).strip()
+        if not text:
+            raise ValidationError({"detail": "Write a note first."})
+        services.log_lead(lead, text, actor(request))
+        return Response(s.LeadEventSerializer(lead.events.all(), many=True).data, status=201)
 
 
 class CouponViewSet(StaffViewSet):
@@ -670,6 +786,8 @@ class NavCountsView(APIView):
     def get(self, request):
         return Response({
             "orders": Order.objects.filter(status="processing").count(),
+            "leads": Lead.objects.filter(status__in=Lead.OPEN).filter(
+                Q(status="new") | Q(next_follow_up__lte=timezone.localdate())).count(),
             "messages": ContactMessage.objects.filter(is_resolved=False).count(),
             "reviews": Review.objects.filter(created_at__gte=timezone.now() - timedelta(days=7)).count(),
         })

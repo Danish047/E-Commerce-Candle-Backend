@@ -5,7 +5,7 @@ from drf_spectacular.utils import OpenApiTypes, extend_schema_field
 from accounts.models import User
 from catalog.models import Category, Mood, Occasion, Product, ProductImage, Review, Section
 from core.models import Announcement, Banner, ContactMessage, NewsletterSubscriber, QuizQuestion, StoreSettings
-from orders.models import Coupon, Order, OrderEvent, OrderItem
+from orders.models import Coupon, Lead, LeadEvent, Order, OrderEvent, OrderItem, OrderPayment
 
 
 # ── Catalog ────────────────────────────────────────────
@@ -167,10 +167,12 @@ class ProductAdminSerializer(serializers.ModelSerializer):
 # ── Orders ─────────────────────────────────────────────
 class OrderItemAdminSerializer(serializers.ModelSerializer):
     line_total = serializers.IntegerField(read_only=True)
+    section_name = serializers.CharField(source="section.name", read_only=True, default=None)
 
     class Meta:
         model = OrderItem
-        fields = ["id", "product_id", "slug", "name", "color", "size", "price", "quantity", "line_total"]
+        fields = ["id", "product_id", "slug", "name", "color", "size", "price", "quantity", "line_total",
+                  "is_custom", "details", "reference_url", "section", "section_name"]
 
 
 class OrderEventSerializer(serializers.ModelSerializer):
@@ -179,37 +181,96 @@ class OrderEventSerializer(serializers.ModelSerializer):
         fields = ["id", "message", "actor", "created_at"]
 
 
+class OrderPaymentSerializer(serializers.ModelSerializer):
+    method_label = serializers.CharField(source="get_method_display", read_only=True)
+
+    class Meta:
+        model = OrderPayment
+        fields = ["id", "amount", "method", "method_label", "note", "actor", "created_at"]
+
+
 class OrderListAdminSerializer(serializers.ModelSerializer):
     customer_name = serializers.CharField(read_only=True)
     items_count = serializers.IntegerField(read_only=True)
+    balance = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Order
-        fields = ["id", "order_number", "customer_name", "email", "items_count", "total",
-                  "payment_method", "payment_status", "status", "created_at"]
+        fields = ["id", "order_number", "customer_name", "email", "items_count", "total", "amount_paid", "balance",
+                  "payment_method", "payment_status", "status", "production_status", "source", "due_date", "created_at"]
 
 
 class OrderDetailAdminSerializer(serializers.ModelSerializer):
     items = OrderItemAdminSerializer(many=True, read_only=True)
     events = OrderEventSerializer(many=True, read_only=True)
+    payments = OrderPaymentSerializer(many=True, read_only=True)
     customer_name = serializers.CharField(read_only=True)
     customer = serializers.SerializerMethodField()
+    balance = serializers.IntegerField(read_only=True)
+    lead_id = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Order
         fields = [
             "id", "order_number", "customer_name", "customer", "email", "items", "subtotal", "discount", "coupon_code",
-            "shipping", "total", "shipping_address", "gift_note", "payment_method", "payment_status",
-            "razorpay_order_id", "razorpay_payment_id", "status", "tracking_url", "courier", "admin_note",
-            "events", "created_at", "updated_at",
+            "shipping", "total", "amount_paid", "balance", "payments", "shipping_address", "gift_note", "payment_method",
+            "payment_status", "razorpay_order_id", "razorpay_payment_id", "status", "production_status", "due_date",
+            "source", "lead_id", "tracking_url", "courier", "admin_note", "events", "created_at", "updated_at",
         ]
-        read_only_fields = [f for f in fields if f not in ("status", "payment_status", "tracking_url", "courier", "admin_note")]
+        read_only_fields = fields
 
     @extend_schema_field(OpenApiTypes.OBJECT)
     def get_customer(self, obj):
         if not obj.user:
             return None
         return {"id": obj.user.id, "name": obj.user.name, "orders_count": obj.user.orders.count()}
+
+
+# ── Leads ─────────────────────────────────────────────
+class LeadEventSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = LeadEvent
+        fields = ["id", "message", "actor", "created_at"]
+
+
+class LeadListSerializer(serializers.ModelSerializer):
+    section_name = serializers.CharField(source="section.name", read_only=True, default=None)
+    order_number = serializers.CharField(source="order.order_number", read_only=True, default=None)
+
+    class Meta:
+        model = Lead
+        fields = ["id", "name", "phone", "email", "source", "section", "section_name", "requirement", "reference_url",
+                  "budget", "quote_amount", "due_date", "next_follow_up", "status", "lost_reason", "order_number",
+                  "created_by", "created_at", "updated_at"]
+        read_only_fields = ["order_number", "created_by", "created_at", "updated_at"]
+
+
+class LeadSerializer(LeadListSerializer):
+    events = LeadEventSerializer(many=True, read_only=True)
+
+    class Meta(LeadListSerializer.Meta):
+        fields = LeadListSerializer.Meta.fields + ["events"]
+
+    def validate_name(self, v):
+        if not v.strip():
+            raise serializers.ValidationError("Enter the customer's name.")
+        return v.strip()
+
+    def validate_requirement(self, v):
+        if not v.strip():
+            raise serializers.ValidationError("Write what the customer wants.")
+        return v.strip()
+
+    def validate(self, data):
+        lead = self.instance
+        status = data.get("status", lead.status if lead else "new")
+        if lead and lead.order_id and status != "won":
+            raise serializers.ValidationError({"status": f"This lead is already order {lead.order.order_number}. Manage it there."})
+        if status == "won" and not (lead and lead.order_id):
+            raise serializers.ValidationError({"status": "Use 'Convert to order' to win a lead."})
+        if status != "lost" and "lost_reason" not in data and lead and lead.lost_reason:
+            data["lost_reason"] = ""
+        return data
 
 
 class CouponAdminSerializer(serializers.ModelSerializer):
