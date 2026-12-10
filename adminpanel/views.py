@@ -455,6 +455,11 @@ class OrderViewSet(mixins.ListModelMixin, mixins.RetrieveModelMixin, mixins.Upda
 
         return Response(s.OrderDetailAdminSerializer(self.get_queryset().get(pk=order.pk)).data)
 
+    def create(self, request, *args, **kwargs):
+        """Staff add an order themselves (phone / WhatsApp / walk-in). Admin login only."""
+        order = services.create_manual_order(data=request.data, actor=actor(request))
+        return Response(s.OrderDetailAdminSerializer(self.get_queryset().get(pk=order.pk)).data, status=201)
+
     @action(detail=True, methods=["post"])
     def note(self, request, order_number=None):
         order = self.get_object()

@@ -139,7 +139,7 @@ All under `/api/admin/`, JWT required, staff only unless marked.
 | `search/?q=` | Quick search across orders, products, customers |
 | `products/` (+ `duplicate/`, `images/`, `images/reorder/`, `bulk/`) | Filters: `search, category, status, stock, ordering` |
 | `categories/`, `moods/`, `occasions/` | Collections |
-| `orders/` (+ `note/`, `export/`) | By order number; PATCH status, payment, courier, tracking |
+| `orders/` (+ `note/`, `export/`) | By order number; PATCH status, payment, courier, tracking; POST adds an order by hand (staff only) |
 | `coupons/`, `customers/` (+ `export/`), `reviews/`, `messages/`, `subscribers/` (+ `export/`), `quiz/` | |
 | `staff/` | Owner only |
 | `settings/` | Everyone reads, owner writes |

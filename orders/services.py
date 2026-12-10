@@ -176,3 +176,111 @@ def change_status(order, new_status, actor):
     log_event(order, f"Status changed from {old} to {new_status}", actor)
     transaction.on_commit(lambda: emails.order_status_changed(order))
     return order
+
+
+MANUAL_STATUSES = ("processing", "shipped", "delivered")
+
+
+def _whole(value, field, default=None):
+    if value in (None, ""):
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise ValidationError({field: ["Enter a whole number."]})
+    if n < 0:
+        raise ValidationError({field: ["Can't be negative."]})
+    return n
+
+
+@transaction.atomic
+def create_manual_order(*, data, actor):
+    """An order the shop staff types in themselves (phone, WhatsApp, Instagram, walk-in).
+
+    Only reachable from the admin panel. Unlike checkout it lets staff set the price per
+    line, a flat discount, the shipping charge and whether the money is already collected.
+    """
+    from accounts.models import User
+
+    items = data.get("items") or []
+    addr = data.get("shipping_address") or {}
+    email = str(data.get("email") or "").strip().lower()
+    method = data.get("payment_method") or "cod"
+    pay_status = data.get("payment_status") or "pending"
+    status = data.get("status") or "processing"
+
+    if not items:
+        raise ValidationError({"detail": "Add at least one product."})
+    if not str(addr.get("name", "")).strip() or not str(addr.get("phone", "")).strip():
+        raise ValidationError({"detail": "Customer name and phone are required."})
+    if method not in dict(Order.PAYMENT_METHODS):
+        raise ValidationError({"payment_method": ["Choose a payment method."]})
+    if pay_status not in ("pending", "paid"):
+        raise ValidationError({"payment_status": ["Choose paid or unpaid."]})
+    if status not in MANUAL_STATUSES:
+        raise ValidationError({"status": ["Choose processing, shipped or delivered."]})
+    if email:
+        from django.core.validators import validate_email
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        try:
+            validate_email(email)
+        except DjangoValidationError:
+            raise ValidationError({"email": ["Enter a valid email or leave it empty."]})
+
+    wanted = {}
+    for line in items:
+        pid = _whole(line.get("product_id"), "items", 0)
+        qty = _whole(line.get("quantity"), "items", 0)
+        if qty <= 0:
+            continue
+        entry = wanted.setdefault(pid, {"qty": 0, "price": None})
+        entry["qty"] += qty
+        price = _whole(line.get("price"), "items")
+        if price is not None:
+            entry["price"] = price
+    if not wanted:
+        raise ValidationError({"detail": "Add at least one product."})
+
+    products = {p.id: p for p in Product.objects.select_for_update().filter(id__in=wanted)}
+    lines, subtotal = [], 0
+    for pid, w in wanted.items():
+        p = products.get(pid)
+        if not p:
+            raise ValidationError({"detail": "One of the products no longer exists."})
+        if w["qty"] > p.stock:
+            raise ValidationError({"detail": f"Only {p.stock} left of {p.name}." if p.stock else f"{p.name} is out of stock."})
+        price = p.price if w["price"] is None else w["price"]
+        lines.append((p, w["qty"], price))
+        subtotal += price * w["qty"]
+
+    store = StoreSettings.load()
+    discount = min(_whole(data.get("discount"), "discount", 0), subtotal)
+    shipping = _whole(data.get("shipping"), "shipping")
+    if shipping is None:
+        shipping = store.shipping_for(subtotal)
+    total = subtotal - discount + shipping
+
+    # Unpaid online orders wait for payment, like the storefront does
+    if method == "razorpay" and pay_status == "pending":
+        status = "pending"
+
+    order = Order.objects.create(
+        user=User.objects.filter(email__iexact=email).first() if email else None,
+        email=email, subtotal=subtotal, discount=discount, shipping=shipping, total=total,
+        shipping_address={k: str(addr.get(k, "")).strip() for k in REQUIRED_ADDRESS + ["line2"]},
+        gift_note=str(data.get("gift_note") or "")[:500],
+        admin_note=str(data.get("admin_note") or ""),
+        payment_method=method, payment_status=pay_status, status=status,
+    )
+    OrderItem.objects.bulk_create([
+        OrderItem(order=order, product=p, slug=p.slug, name=p.name, color=p.color, size=p.size, price=price, quantity=q)
+        for p, q, price in lines
+    ])
+    for p, q, _ in lines:
+        Product.objects.filter(pk=p.pk).update(stock=F("stock") - q)
+
+    log_event(order, f"Order added manually ({order.get_payment_method_display()}, "
+                     f"{'paid' if pay_status == 'paid' else 'unpaid'})", actor)
+    if data.get("notify_customer") and email:
+        transaction.on_commit(lambda: emails.order_placed(order))
+    return order

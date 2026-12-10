@@ -7,6 +7,7 @@ import hmac
 import json
 from unittest import mock
 
+from django.core.cache import cache
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
@@ -160,6 +161,7 @@ class AdminPanelTests(TestCase):
         call_command("seed_store", "--owner", "owner@test.in", "--password", "Owner@1234", verbosity=0)
 
     def setUp(self):
+        cache.clear()  # the admin login throttle (10/min) is shared across tests
         self.c = APIClient()
         r = self.c.post("/api/admin/auth/login/", {"email": "owner@test.in", "password": "Owner@1234"}, format="json")
         self.assertEqual(r.status_code, 200, r.content)
@@ -212,6 +214,31 @@ class AdminPanelTests(TestCase):
         self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"status": "processing"}, format="json").status_code, 400)
         self.assertGreaterEqual(len(cancel.data["events"]), 3)
         self.assertEqual(self.c.get("/api/admin/orders/export/").status_code, 200)
+
+    def test_staff_can_add_order_manually(self):
+        p = Product.objects.get(slug="monsoon-chai")
+        start = p.stock
+        body = {
+            "items": [{"product_id": p.id, "quantity": 2, "price": 500}],
+            "shipping_address": {"name": "Walk-in Ravi", "phone": "9876543210"},
+            "payment_method": "cod", "payment_status": "paid", "status": "delivered",
+            "discount": 100, "shipping": 0, "admin_note": "Sold at the stall",
+        }
+        r = self.c.post("/api/admin/orders/", body, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual((r.data["subtotal"], r.data["discount"], r.data["total"]), (1000, 100, 900))
+        self.assertEqual((r.data["status"], r.data["payment_status"], r.data["email"]), ("delivered", "paid", ""))
+        p.refresh_from_db()
+        self.assertEqual(p.stock, start - 2)
+        # the order can still be updated later even without an email
+        num = r.data["order_number"]
+        self.assertEqual(self.c.patch(f"/api/admin/orders/{num}/", {"admin_note": "ok"}, format="json").status_code, 200)
+        # unpaid online order waits for payment; too many units is refused
+        r2 = self.c.post("/api/admin/orders/", {**body, "payment_method": "razorpay", "payment_status": "pending", "email": "a@b.in"}, format="json")
+        self.assertEqual(r2.data["status"], "pending")
+        self.assertEqual(self.c.post("/api/admin/orders/", {**body, "items": [{"product_id": p.id, "quantity": 99999}]}, format="json").status_code, 400)
+        # storefront customers and anonymous visitors can't use it
+        self.assertEqual(APIClient().post("/api/admin/orders/", body, format="json").status_code, 401)
 
     def test_staff_management(self):
         r = self.c.post("/api/admin/staff/", {"name": "Asha", "email": "asha@test.in", "password": "helper123"}, format="json")

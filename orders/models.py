@@ -72,7 +72,7 @@ class Order(models.Model):
 
     order_number = models.CharField(max_length=20, unique=True, blank=True)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="orders")
-    email = models.EmailField()
+    email = models.EmailField(blank=True, help_text="Can be empty for orders added by staff")
 
     subtotal = models.PositiveIntegerField()
     discount = models.PositiveIntegerField(default=0)
